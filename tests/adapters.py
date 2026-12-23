@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import torch
+import torch.distributed as dist
 
-
+from cs336_basics.flash_attention import FlashAttention, FlashAttentionTriton
+from cs336_basics.optimizer_state_sharding import OptimizerStateSharding
+from cs336_basics.fully_sharded_data_parallel import FSDP
 
 def get_flashattention_autograd_function_pytorch() -> type:
     """
@@ -14,7 +17,7 @@ def get_flashattention_autograd_function_pytorch() -> type:
         A class object (not an instance of the class)
     """
     # For example: return MyFlashAttnAutogradFunctionClass
-    raise NotImplementedError
+    return FlashAttention
 
 
 def get_flashattention_autograd_function_triton() -> type:
@@ -30,7 +33,7 @@ def get_flashattention_autograd_function_triton() -> type:
         A class object (not an instance of the class)
     """
     # For example: return MyTritonFlashAttentionAutogradFunctionClass
-    raise NotImplementedError
+    return FlashAttentionTriton
 
 
 def get_ddp(module: torch.nn.Module) -> torch.nn.Module:
@@ -85,7 +88,7 @@ def get_fsdp(module: torch.nn.Module, compute_dtype: torch.dtype | None = None) 
         Instance of an FSDP class.
     """
     # For example: return FSDP(module, compute_dtype=compute_dtype)
-    raise NotImplementedError
+    return FSDP(module, compute_dtype=compute_dtype)
 
 
 def fsdp_on_after_backward(fsdp_model: torch.nn.Module, optimizer: torch.optim.Optimizer):
@@ -99,8 +102,8 @@ def fsdp_on_after_backward(fsdp_model: torch.nn.Module, optimizer: torch.optim.O
         optimizer: torch.optim.Optimizer
             Optimizer being used with the FSDP-wrapped model.
     """
-    # For example: fsdp_model.finish_gradient_synchronization()
-    raise NotImplementedError
+    if hasattr(fsdp_model, "finish_gradient_synchronization"):
+        fsdp_model.finish_gradient_synchronization()
 
 
 def fsdp_gather_full_params(fsdp_model: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -114,7 +117,25 @@ def fsdp_gather_full_params(fsdp_model: torch.nn.Module) -> dict[str, torch.Tens
     Returns:
         State dictionary mapping parameter names to full (unsharded) tensors.
     """
-    raise NotImplementedError
+    gathered: dict[str, torch.Tensor] = {}
+    for name, param in fsdp_model.module.named_parameters():
+        if name in fsdp_model._sharded_layers:
+            state = fsdp_model._sharded_layers[name]
+            local = param.detach().clone()
+            world_size = dist.get_world_size() if dist.is_initialized() else 1
+            if world_size > 1:
+                max_chunk = max(state["split_sizes"])
+                if local.shape[0] < max_chunk:
+                    pad = torch.zeros(max_chunk - local.shape[0], *local.shape[1:], dtype=local.dtype, device=local.device)
+                    local = torch.cat([local, pad], dim=0)
+                gathered_list = [torch.empty_like(local) for _ in range(world_size)]
+                dist.all_gather(gathered_list, local)
+                gathered[name] = torch.cat([gathered_list[i][: state["split_sizes"][i]] for i in range(world_size)], dim=0)
+            else:
+                gathered[name] = param.detach().clone()
+        else:
+            gathered[name] = param.detach().clone()
+    return gathered
 
 
 def get_sharded_optimizer(params, optimizer_cls: type[torch.optim.Optimizer], **kwargs) -> torch.optim.Optimizer:
@@ -133,4 +154,4 @@ def get_sharded_optimizer(params, optimizer_cls: type[torch.optim.Optimizer], **
     Returns:
         Instance of sharded optimizer.
     """
-    raise NotImplementedError
+    return OptimizerStateSharding(params, optimizer_cls, **kwargs)
